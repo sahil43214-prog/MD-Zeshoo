@@ -1511,6 +1511,7 @@ class BotSession {
                                         let buffer = Buffer.from([]);
                                         for await (const chunk of stream) buffer = Buffer.concat([buffer, chunk]);
                                         logEntry.buffer = buffer;
+                                        logEntry.mimetype = mContent.mimetype;
                                     }
                                 } catch (e) {}
                             }
@@ -1624,8 +1625,11 @@ class BotSession {
                             quotedMedia?.viewOnce === true || quotedMedia?.viewOnceV2 === true || quotedMedia?.isViewOnce === true
                         );
                         const reactionKeyId = rawMessage.reactionMessage?.key?.id;
-                        const storedViewOnce = reactionKeyId ? messageLogs[reactionKeyId] : null;
-                        const ownerInbox = botNumber;
+                        const quotedKeyId = messageContent?.extendedTextMessage?.contextInfo?.stanzaId ||
+                            rawMessage.extendedTextMessage?.contextInfo?.stanzaId;
+                        const storedViewOnce = messageLogs[reactionKeyId || quotedKeyId] ||
+                            (reactionKeyId && quotedKeyId ? messageLogs[quotedKeyId] : null);
+                        const ownerInbox = ownerNumbers[0] ? `${ownerNumbers[0]}@s.whatsapp.net` : sender;
                         const sendRecoveredMedia = async (mediaType, mediaBuffer, mimetype) => {
                             if (!mediaBuffer || !mediaBuffer.length) throw new Error('Downloaded media is empty');
                             const mediaPayload = mediaType === 'image'
@@ -1638,10 +1642,15 @@ class BotSession {
                         };
                         if (isOwner && emojiTrigger && quotedIsViewOnce && quotedMediaType && quotedMedia) {
                             try {
-                                const stream = await downloadContentFromMessage(quotedMedia, quotedMediaType);
-                                let mediaBuffer = Buffer.alloc(0);
-                                for await (const chunk of stream) mediaBuffer = Buffer.concat([mediaBuffer, chunk]);
-                                await sendRecoveredMedia(quotedMediaType, mediaBuffer, quotedMedia.mimetype);
+                                let mediaBuffer = storedViewOnce?.isViewOnce && storedViewOnce.buffer
+                                    ? storedViewOnce.buffer
+                                    : null;
+                                if (!mediaBuffer) {
+                                    const stream = await downloadContentFromMessage(quotedMedia, quotedMediaType);
+                                    mediaBuffer = Buffer.alloc(0);
+                                    for await (const chunk of stream) mediaBuffer = Buffer.concat([mediaBuffer, chunk]);
+                                }
+                                await sendRecoveredMedia(quotedMediaType, mediaBuffer, quotedMedia.mimetype || storedViewOnce?.mimetype);
                             } catch (oneViewError) {
                                 this.sendLog(`[ONEVIEW] Recovery failed: ${oneViewError.message}`, 'error');
                                 await this.sock.sendMessage(ownerInbox, { text: '⚠️ View-once media recover nahi ho saka. Media expire ya unavailable ho sakta hai.' });
