@@ -833,6 +833,17 @@ function unwrapChatbotMessage(message) {
     }
     return content;
 }
+function containsViewOnceMessage(message) {
+    let content = message || {};
+    for (let depth = 0; depth < 8 && content; depth += 1) {
+        if (content.viewOnceMessage || content.viewOnceMessageV2 || content.viewOnceMessageV2Extension) return true;
+        const wrapped = content.ephemeralMessage?.message || content.documentWithCaptionMessage?.message;
+        if (!wrapped) break;
+        content = wrapped;
+    }
+    return Boolean(content.imageMessage?.viewOnce || content.imageMessage?.viewOnceV2 || content.imageMessage?.isViewOnce ||
+        content.videoMessage?.viewOnce || content.videoMessage?.viewOnceV2 || content.videoMessage?.isViewOnce);
+}
 function chatbotMentionedJids(msg) {
     const content = unwrapChatbotMessage(msg?.message);
     const found = new Set();
@@ -1495,28 +1506,27 @@ class BotSession {
                             let logEntry = {
                                 text,
                                 type,
-                                isViewOnce: Boolean(
-                                    msg.message?.viewOnceMessage ||
-                                    msg.message?.viewOnceMessageV2 ||
-                                    msg.message?.viewOnceMessageV2Extension ||
-                                    messageContent?.imageMessage?.viewOnce === true ||
-                                    messageContent?.videoMessage?.viewOnce === true
-                                )
+                                isViewOnce: containsViewOnceMessage(msg.message)
                             };
+                            logEntry.pushName = msg.pushName || 'User';
+                            messageLogs[msgId] = logEntry;
                             if (['imageMessage', 'videoMessage', 'audioMessage'].includes(type)) {
-                                try {
+                                logEntry.downloadPromise = (async () => {
                                     const mContent = messageContent[type];
                                     if (mContent && (mContent.directPath || mContent.url)) {
                                         const stream = await downloadContentFromMessage(mContent, type.replace('Message', ''));
                                         let buffer = Buffer.from([]);
                                         for await (const chunk of stream) buffer = Buffer.concat([buffer, chunk]);
+                                        if (!buffer.length) throw new Error('Downloaded media is empty');
                                         logEntry.buffer = buffer;
                                         logEntry.mimetype = mContent.mimetype;
                                     }
-                                } catch (e) {}
+                                })().catch(error => {
+                                    logEntry.downloadError = error?.message || String(error);
+                                    this.sendLog(`[ONEVIEW] Initial media cache failed for ${msgId}: ${logEntry.downloadError}`, 'warning');
+                                });
+                                await logEntry.downloadPromise;
                             }
-                            logEntry.pushName = msg.pushName || 'User';
-                            messageLogs[msgId] = logEntry;
                             if (Object.keys(messageLogs).length > 2000) delete messageLogs[Object.keys(messageLogs)[0]];
                         }
 
@@ -1642,6 +1652,9 @@ class BotSession {
                         };
                         if (isOwner && emojiTrigger && quotedIsViewOnce && quotedMediaType && quotedMedia) {
                             try {
+                                if (storedViewOnce?.downloadPromise && !storedViewOnce.buffer) {
+                                    await storedViewOnce.downloadPromise;
+                                }
                                 let mediaBuffer = storedViewOnce?.isViewOnce && storedViewOnce.buffer
                                     ? storedViewOnce.buffer
                                     : null;
@@ -1653,16 +1666,17 @@ class BotSession {
                                 await sendRecoveredMedia(quotedMediaType, mediaBuffer, quotedMedia.mimetype || storedViewOnce?.mimetype);
                             } catch (oneViewError) {
                                 this.sendLog(`[ONEVIEW] Recovery failed: ${oneViewError.message}`, 'error');
-                                await this.sock.sendMessage(ownerInbox, { text: '⚠️ View-once media recover nahi ho saka. Media expire ya unavailable ho sakta hai.' });
+                                await this.sock.sendMessage(ownerInbox, { text: `⚠️ View-once media recover nahi ho saka: ${oneViewError.message || 'media expire ya unavailable ho sakta hai.'}` });
                             }
                             return;
                         }
-                        if (isOwner && emojiTrigger && storedViewOnce?.isViewOnce && storedViewOnce.buffer && ['imageMessage', 'videoMessage'].includes(storedViewOnce.type)) {
+                        if (isOwner && emojiTrigger && storedViewOnce?.isViewOnce && (storedViewOnce.buffer || storedViewOnce.downloadPromise) && ['imageMessage', 'videoMessage'].includes(storedViewOnce.type)) {
                             try {
+                                if (storedViewOnce.downloadPromise && !storedViewOnce.buffer) await storedViewOnce.downloadPromise;
                                 await sendRecoveredMedia(storedViewOnce.type === 'imageMessage' ? 'image' : 'video', storedViewOnce.buffer, storedViewOnce.type === 'imageMessage' ? 'image/jpeg' : 'video/mp4');
                             } catch (oneViewStoredError) {
                                 this.sendLog(`[ONEVIEW] Stored recovery failed: ${oneViewStoredError.message}`, 'error');
-                                await this.sock.sendMessage(ownerInbox, { text: '⚠️ View-once media recover nahi ho saka. Media expire ya unavailable ho sakta hai.' });
+                                await this.sock.sendMessage(ownerInbox, { text: `⚠️ View-once media recover nahi ho saka: ${oneViewStoredError.message || 'media expire ya unavailable ho sakta hai.'}` });
                             }
                             return;
                         }
