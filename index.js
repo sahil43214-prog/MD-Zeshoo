@@ -1509,18 +1509,24 @@ class BotSession {
                                 isViewOnce: containsViewOnceMessage(msg.message)
                             };
                             logEntry.pushName = msg.pushName || 'User';
+                            // Keep the original WAMessage: quoted view-once copies may
+                            // omit url/directPath, while Baileys can extract/reupload it
+                            // from the original message object.
+                            if (logEntry.isViewOnce) logEntry.originalMessage = msg;
                             messageLogs[msgId] = logEntry;
                             if (['imageMessage', 'videoMessage', 'audioMessage'].includes(type)) {
                                 logEntry.downloadPromise = (async () => {
                                     const mContent = messageContent[type];
-                                    if (mContent && (mContent.directPath || mContent.url)) {
-                                        const stream = await downloadContentFromMessage(mContent, type.replace('Message', ''));
-                                        let buffer = Buffer.from([]);
-                                        for await (const chunk of stream) buffer = Buffer.concat([buffer, chunk]);
-                                        if (!buffer.length) throw new Error('Downloaded media is empty');
-                                        logEntry.buffer = buffer;
-                                        logEntry.mimetype = mContent.mimetype;
-                                    }
+                                    if (!mContent) return;
+                                    const buffer = await this.sock.downloadMediaMessage(
+                                        msg,
+                                        'buffer',
+                                        {},
+                                        { reuploadRequest: this.sock.updateMediaMessage }
+                                    );
+                                    if (!buffer?.length) throw new Error('Downloaded media is empty');
+                                    logEntry.buffer = buffer;
+                                    logEntry.mimetype = mContent.mimetype;
                                 })().catch(error => {
                                     logEntry.downloadError = error?.message || String(error);
                                     this.sendLog(`[ONEVIEW] Initial media cache failed for ${msgId}: ${logEntry.downloadError}`, 'warning');
@@ -1659,9 +1665,18 @@ class BotSession {
                                     ? storedViewOnce.buffer
                                     : null;
                                 if (!mediaBuffer) {
-                                    const stream = await downloadContentFromMessage(quotedMedia, quotedMediaType);
-                                    mediaBuffer = Buffer.alloc(0);
-                                    for await (const chunk of stream) mediaBuffer = Buffer.concat([mediaBuffer, chunk]);
+                                    if (storedViewOnce?.originalMessage) {
+                                        mediaBuffer = await this.sock.downloadMediaMessage(
+                                            storedViewOnce.originalMessage,
+                                            'buffer',
+                                            {},
+                                            { reuploadRequest: this.sock.updateMediaMessage }
+                                        );
+                                    } else {
+                                        const stream = await downloadContentFromMessage(quotedMedia, quotedMediaType);
+                                        mediaBuffer = Buffer.alloc(0);
+                                        for await (const chunk of stream) mediaBuffer = Buffer.concat([mediaBuffer, chunk]);
+                                    }
                                 }
                                 await sendRecoveredMedia(quotedMediaType, mediaBuffer, quotedMedia.mimetype || storedViewOnce?.mimetype);
                             } catch (oneViewError) {
@@ -1673,6 +1688,14 @@ class BotSession {
                         if (isOwner && emojiTrigger && storedViewOnce?.isViewOnce && (storedViewOnce.buffer || storedViewOnce.downloadPromise) && ['imageMessage', 'videoMessage'].includes(storedViewOnce.type)) {
                             try {
                                 if (storedViewOnce.downloadPromise && !storedViewOnce.buffer) await storedViewOnce.downloadPromise;
+                                if (!storedViewOnce.buffer && storedViewOnce.originalMessage) {
+                                    storedViewOnce.buffer = await this.sock.downloadMediaMessage(
+                                        storedViewOnce.originalMessage,
+                                        'buffer',
+                                        {},
+                                        { reuploadRequest: this.sock.updateMediaMessage }
+                                    );
+                                }
                                 await sendRecoveredMedia(storedViewOnce.type === 'imageMessage' ? 'image' : 'video', storedViewOnce.buffer, storedViewOnce.type === 'imageMessage' ? 'image/jpeg' : 'video/mp4');
                             } catch (oneViewStoredError) {
                                 this.sendLog(`[ONEVIEW] Stored recovery failed: ${oneViewStoredError.message}`, 'error');
