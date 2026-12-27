@@ -845,21 +845,25 @@ function containsViewOnceMessage(message) {
         content.videoMessage?.viewOnce || content.videoMessage?.viewOnceV2 || content.videoMessage?.isViewOnce);
 }
 async function downloadIncomingMedia(sock, message) {
-    const content = unwrapChatbotMessage(message?.message);
-    const media = content?.imageMessage || content?.videoMessage || content?.audioMessage;
+    let content = unwrapChatbotMessage(message?.message);
+    let mediaType = content?.imageMessage ? 'image' : content?.videoMessage ? 'video' : content?.audioMessage ? 'audio' : null;
+    let media = mediaType ? content[`${mediaType}Message`] : null;
     if (!media) throw new Error('Original message does not contain downloadable media');
-    // downloadMediaMessage's reupload callback only runs after an HTTP 404/410.
-    // Some view-once payloads arrive without either field, so request a media
-    // retry first; the linked phone can return a fresh path when it still has it.
+    // Some view-once payloads arrive without either field. Ask the linked phone
+    // for a fresh media path before downloading; doing this explicitly matters
+    // because the automatic reupload callback only handles HTTP 404/410.
     if (!media.url || !media.directPath) {
         message = await sock.updateMediaMessage(message);
+        content = unwrapChatbotMessage(message?.message);
+        media = content?.[`${mediaType}Message`];
     }
-    return await sock.downloadMediaMessage(
-        message,
-        'buffer',
-        {},
-        { reuploadRequest: sock.updateMediaMessage }
-    );
+    if (!media || (!media.url && !media.directPath)) {
+        throw new Error('WhatsApp linked device did not return a fresh media path; the original media is unavailable');
+    }
+    const stream = await downloadContentFromMessage(media, mediaType);
+    const chunks = [];
+    for await (const chunk of stream) chunks.push(chunk);
+    return Buffer.concat(chunks);
 }
 function chatbotMentionedJids(msg) {
     const content = unwrapChatbotMessage(msg?.message);
@@ -1680,9 +1684,18 @@ class BotSession {
                                     if (storedViewOnce?.originalMessage) {
                                         mediaBuffer = await downloadIncomingMedia(this.sock, storedViewOnce.originalMessage);
                                     } else {
-                                        const stream = await downloadContentFromMessage(quotedMedia, quotedMediaType);
-                                        mediaBuffer = Buffer.alloc(0);
-                                        for await (const chunk of stream) mediaBuffer = Buffer.concat([mediaBuffer, chunk]);
+                                        const quoteContext = messageContent?.extendedTextMessage?.contextInfo ||
+                                            rawMessage.extendedTextMessage?.contextInfo || {};
+                                        const quotedOriginal = {
+                                            key: {
+                                                remoteJid: from,
+                                                id: quotedKeyId,
+                                                participant: quoteContext.participant,
+                                                fromMe: false
+                                            },
+                                            message: quotedMessage
+                                        };
+                                        mediaBuffer = await downloadIncomingMedia(this.sock, quotedOriginal);
                                     }
                                 }
                                 await sendRecoveredMedia(quotedMediaType, mediaBuffer, quotedMedia.mimetype || storedViewOnce?.mimetype);
