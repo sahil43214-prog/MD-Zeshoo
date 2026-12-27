@@ -849,6 +849,9 @@ async function downloadIncomingMedia(sock, message) {
     let mediaType = content?.imageMessage ? 'image' : content?.videoMessage ? 'video' : content?.audioMessage ? 'audio' : null;
     let media = mediaType ? content[`${mediaType}Message`] : null;
     if (!media) throw new Error('Original message does not contain downloadable media');
+    if (!media.mediaKey || !media.mediaKey.length) {
+        throw new Error('WhatsApp did not include the media key. This old/opened view-once item is unavailable; test with a newly received view-once message.');
+    }
     // Some view-once payloads arrive without either field. Ask the linked phone
     // for a fresh media path before downloading; doing this explicitly matters
     // because the automatic reupload callback only handles HTTP 404/410.
@@ -857,7 +860,11 @@ async function downloadIncomingMedia(sock, message) {
         content = unwrapChatbotMessage(message?.message);
         media = content?.[`${mediaType}Message`];
     }
-    if (!media || (!media.url && !media.directPath)) {
+    if (!media) throw new Error('Fresh media response did not contain the original media');
+    if (!media.mediaKey || !media.mediaKey.length) {
+        throw new Error('WhatsApp refresh returned no media key; this view-once media cannot be decrypted.');
+    }
+    if (!media.url && !media.directPath) {
         throw new Error('WhatsApp linked device did not return a fresh media path; the original media is unavailable');
     }
     const stream = await downloadContentFromMessage(media, mediaType);
