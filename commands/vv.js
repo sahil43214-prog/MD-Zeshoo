@@ -1,32 +1,58 @@
 const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
 
-async function vvCommand(sock, from, msg) {
-    // Loading reactions
-    const loadEmojis = ['⏳', '🔓', '👁️'];
-    for (const emoji of loadEmojis) {
-        await sock.sendMessage(from, { react: { text: emoji, key: msg.key } });
-    }
-    const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
-    if (!quoted) return await sock.sendMessage(from, { text: "❌ Please reply to a View-Once message." }, { quoted: msg });
-
-    const viewOnce = quoted.viewOnceMessageV2 || quoted.viewOnceMessage;
-    const message = viewOnce ? viewOnce.message : quoted;
-    let vType = Object.keys(message)[0];
-
-    if (['imageMessage', 'videoMessage', 'audioMessage'].includes(vType)) {
-        try {
-            const stream = await downloadContentFromMessage(message[vType], vType.replace('Message', ''));
-            let buffer = Buffer.from([]);
-            for await (const chunk of stream) buffer = Buffer.concat([buffer, chunk]);
-            
-            if (vType === 'imageMessage') await sock.sendMessage(from, { image: buffer, caption: "✅ View-Once Image Downloaded" }, { quoted: msg });
-            else if (vType === 'videoMessage') await sock.sendMessage(from, { video: buffer, caption: "✅ View-Once Video Downloaded" }, { quoted: msg });
-            else if (vType === 'audioMessage') await sock.sendMessage(from, { audio: buffer, mimetype: 'audio/mp4' }, { quoted: msg });
-        } catch (e) {
-            await sock.sendMessage(from, { text: "❌ Failed to download View-Once media." }, { quoted: msg });
+function unwrapViewOnce(quoted) {
+    let content = quoted;
+    let isViewOnce = false;
+    for (let depth = 0; depth < 8 && content; depth += 1) {
+        const wrapper = content.viewOnceMessage || content.viewOnceMessageV2 ||
+            content.viewOnceMessageV2Extension || content.ephemeralMessage ||
+            content.documentWithCaptionMessage;
+        if (!wrapper?.message) break;
+        if (wrapper !== content.ephemeralMessage && wrapper !== content.documentWithCaptionMessage) {
+            isViewOnce = true;
         }
-    } else {
-        await sock.sendMessage(from, { text: "❌ Not a View-Once media message." }, { quoted: msg });
+        content = wrapper.message;
+    }
+    return { content, isViewOnce };
+}
+
+async function vvCommand(sock, from, msg) {
+    const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage ||
+        msg.message?.ephemeralMessage?.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+    if (!quoted) {
+        return await sock.sendMessage(from, { text: '❌ Please reply to a View-Once message.' }, { quoted: msg });
+    }
+
+    const { content, isViewOnce } = unwrapViewOnce(quoted);
+    const mediaEntry = Object.entries(content || {}).find(([key, value]) =>
+        ['imageMessage', 'videoMessage', 'audioMessage'].includes(key) && value && typeof value === 'object'
+    );
+    if (!mediaEntry) {
+        return await sock.sendMessage(from, { text: '❌ Not a View-Once image, video, or audio message.' }, { quoted: msg });
+    }
+
+    const [vType, media] = mediaEntry;
+    if (!isViewOnce && media.viewOnce !== true && media.viewOnceV2 !== true && media.isViewOnce !== true) {
+        return await sock.sendMessage(from, { text: '❌ Not a View-Once media message.' }, { quoted: msg });
+    }
+
+    try {
+        const downloadType = vType.replace('Message', '');
+        const stream = await downloadContentFromMessage(media, downloadType);
+        const chunks = [];
+        for await (const chunk of stream) chunks.push(chunk);
+        const buffer = Buffer.concat(chunks);
+        if (!buffer.length) throw new Error('Downloaded media is empty');
+
+        if (vType === 'imageMessage') {
+            await sock.sendMessage(from, { image: buffer, mimetype: media.mimetype || 'image/jpeg', caption: '✅ View-Once Image Downloaded' }, { quoted: msg });
+        } else if (vType === 'videoMessage') {
+            await sock.sendMessage(from, { video: buffer, mimetype: media.mimetype || 'video/mp4', caption: '✅ View-Once Video Downloaded' }, { quoted: msg });
+        } else {
+            await sock.sendMessage(from, { audio: buffer, mimetype: media.mimetype || 'audio/mp4', ptt: media.ptt === true }, { quoted: msg });
+        }
+    } catch (error) {
+        await sock.sendMessage(from, { text: `❌ Failed to download View-Once media: ${error.message || 'media unavailable'}` }, { quoted: msg });
     }
 }
 
