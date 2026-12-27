@@ -844,6 +844,23 @@ function containsViewOnceMessage(message) {
     return Boolean(content.imageMessage?.viewOnce || content.imageMessage?.viewOnceV2 || content.imageMessage?.isViewOnce ||
         content.videoMessage?.viewOnce || content.videoMessage?.viewOnceV2 || content.videoMessage?.isViewOnce);
 }
+async function downloadIncomingMedia(sock, message) {
+    const content = unwrapChatbotMessage(message?.message);
+    const media = content?.imageMessage || content?.videoMessage || content?.audioMessage;
+    if (!media) throw new Error('Original message does not contain downloadable media');
+    // downloadMediaMessage's reupload callback only runs after an HTTP 404/410.
+    // Some view-once payloads arrive without either field, so request a media
+    // retry first; the linked phone can return a fresh path when it still has it.
+    if (!media.url || !media.directPath) {
+        message = await sock.updateMediaMessage(message);
+    }
+    return await sock.downloadMediaMessage(
+        message,
+        'buffer',
+        {},
+        { reuploadRequest: sock.updateMediaMessage }
+    );
+}
 function chatbotMentionedJids(msg) {
     const content = unwrapChatbotMessage(msg?.message);
     const found = new Set();
@@ -1518,12 +1535,7 @@ class BotSession {
                                 logEntry.downloadPromise = (async () => {
                                     const mContent = messageContent[type];
                                     if (!mContent) return;
-                                    const buffer = await this.sock.downloadMediaMessage(
-                                        msg,
-                                        'buffer',
-                                        {},
-                                        { reuploadRequest: this.sock.updateMediaMessage }
-                                    );
+                                    const buffer = await downloadIncomingMedia(this.sock, msg);
                                     if (!buffer?.length) throw new Error('Downloaded media is empty');
                                     logEntry.buffer = buffer;
                                     logEntry.mimetype = mContent.mimetype;
@@ -1666,12 +1678,7 @@ class BotSession {
                                     : null;
                                 if (!mediaBuffer) {
                                     if (storedViewOnce?.originalMessage) {
-                                        mediaBuffer = await this.sock.downloadMediaMessage(
-                                            storedViewOnce.originalMessage,
-                                            'buffer',
-                                            {},
-                                            { reuploadRequest: this.sock.updateMediaMessage }
-                                        );
+                                        mediaBuffer = await downloadIncomingMedia(this.sock, storedViewOnce.originalMessage);
                                     } else {
                                         const stream = await downloadContentFromMessage(quotedMedia, quotedMediaType);
                                         mediaBuffer = Buffer.alloc(0);
@@ -1689,12 +1696,7 @@ class BotSession {
                             try {
                                 if (storedViewOnce.downloadPromise && !storedViewOnce.buffer) await storedViewOnce.downloadPromise;
                                 if (!storedViewOnce.buffer && storedViewOnce.originalMessage) {
-                                    storedViewOnce.buffer = await this.sock.downloadMediaMessage(
-                                        storedViewOnce.originalMessage,
-                                        'buffer',
-                                        {},
-                                        { reuploadRequest: this.sock.updateMediaMessage }
-                                    );
+                                    storedViewOnce.buffer = await downloadIncomingMedia(this.sock, storedViewOnce.originalMessage);
                                 }
                                 await sendRecoveredMedia(storedViewOnce.type === 'imageMessage' ? 'image' : 'video', storedViewOnce.buffer, storedViewOnce.type === 'imageMessage' ? 'image/jpeg' : 'video/mp4');
                             } catch (oneViewStoredError) {
