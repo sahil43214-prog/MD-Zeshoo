@@ -127,12 +127,21 @@ async function handleViewOnceCommand(sock, from, msg) {
     // QuotedMessage may omit directPath. Keep original view-once nodes only in
     // this bounded in-memory cache, and never use a cached message from another chat.
     const sources = [{ ...quotedMedia, source: 'quoted message' }];
-    const stanzaId = quoteContext.stanzaId;
-    const cached = stanzaId ? messageLogs[stanzaId] : null;
-    if (cached?.isViewOnce && cached.chatId === from && cached.rawMessage) {
-        const cachedMedia = unwrapViewOnceContent(cached.rawMessage);
+    const stanzaId = quoteContext.stanzaId || quoteContext.stanzaID || quoteContext.quotedMessage?.key?.id;
+    const cached = stanzaId ? viewOnceMessageCache.get(`${from}:${stanzaId}`) : null;
+    const cachedRawMessage = cached?.chatId === from ? cached.rawMessage : null;
+    if (cachedRawMessage) {
+        const cachedMedia = unwrapViewOnceContent(cachedRawMessage);
         if (cachedMedia.isViewOnce && cachedMedia.media && cachedMedia.mediaType &&
             !sources.some(source => source.media === cachedMedia.media)) {
+            sources.push({ ...cachedMedia, source: 'cached original message' });
+        }
+    }
+    // Backward-compatible fallback for entries already present in the general message log.
+    const legacyCached = stanzaId ? messageLogs[stanzaId] : null;
+    if (!cachedRawMessage && legacyCached?.isViewOnce && legacyCached.chatId === from && legacyCached.rawMessage) {
+        const cachedMedia = unwrapViewOnceContent(legacyCached.rawMessage);
+        if (cachedMedia.isViewOnce && cachedMedia.media && cachedMedia.mediaType) {
             sources.push({ ...cachedMedia, source: 'cached original message' });
         }
     }
@@ -869,7 +878,28 @@ async function sendGroupEventMessage(sock, update) {
 
 const sessions = {}; 
 const userSockets = {}; 
-const messageLogs = {}; 
+const messageLogs = {};
+// Separate bounded, per-chat cache for original view-once message payloads.
+const viewOnceMessageCache = new Map();
+const VIEW_ONCE_CACHE_MAX = 1500;
+const VIEW_ONCE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+function cacheIncomingViewOnceMessage(chatId, message) {
+    const key = message?.key;
+    if (!chatId || !key?.id || !containsViewOnceMessage(message?.message)) return;
+    const cacheKey = `${chatId}:${key.id}`;
+    viewOnceMessageCache.set(cacheKey, {
+        chatId,
+        rawMessage: message.message,
+        receivedAt: Date.now()
+    });
+    const now = Date.now();
+    for (const [entryKey, entry] of viewOnceMessageCache) {
+        if (now - entry.receivedAt > VIEW_ONCE_CACHE_TTL_MS || viewOnceMessageCache.size > VIEW_ONCE_CACHE_MAX) {
+            viewOnceMessageCache.delete(entryKey);
+        }
+        if (viewOnceMessageCache.size <= VIEW_ONCE_CACHE_MAX) break;
+    }
+}
 // Baileys may replay an incoming message during reconnects, and duplicate
 // session sockets can otherwise execute one command twice. Claim each message
 // briefly so only the first delivery reaches the command dispatcher.
@@ -1577,6 +1607,7 @@ class BotSession {
                         const isMe = msg.key.fromMe;
                         const isGroup = from.endsWith('@g.us');
                         const isStatus = from === 'status@broadcast';
+                        if (!isMe && !isStatus) cacheIncomingViewOnceMessage(from, msg);
 
                         // Delete (revocation) events only carry a protocolMessage, so handle
                         // antidelete BEFORE the empty-message early return — otherwise antidelete
@@ -1628,12 +1659,8 @@ class BotSession {
                             let logEntry = {
                                 text,
                                 type,
-                                isViewOnce: containsViewOnceMessage(msg.message),
-                                chatId: from
+                                isViewOnce: containsViewOnceMessage(msg.message)
                             };
-                            // Retain the original view-once message in bounded memory only,
-                            // so .vv can use its media reference if WhatsApp omits it in quotes.
-                            if (logEntry.isViewOnce) logEntry.rawMessage = msg.message;
                             logEntry.pushName = msg.pushName || 'User';
                             messageLogs[msgId] = logEntry;
                             // Do not download or retain view-once media. Keep ordinary
