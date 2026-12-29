@@ -1,3 +1,5 @@
-module.exports = async function(sock, chatId, msg) {
-    await sock.sendMessage(chatId, { text: '\u1F5D1\uFE0F Clearing chat...\n\nThis will delete bot messages.' }, { quoted: msg });
+module.exports = async function clearCommand(sock, chatId, msg) {
+    return await sock.sendMessage(chatId, {
+        text: 'ℹ️ WhatsApp does not let bots bulk-clear chat history. To clear this chat, open the chat options in WhatsApp and choose “Clear chat”.'
+    }, { quoted: msg });
 };
