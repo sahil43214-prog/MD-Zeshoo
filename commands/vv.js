@@ -15,16 +15,14 @@ const MEDIA_TYPES = {
     audioMessage: 'audio',
 };
 
-function unwrapQuotedMessage(value) {
+function unwrapMessage(value) {
     let content = value;
     let isViewOnce = false;
     const visited = new Set();
 
-    // WhatsApp may nest ephemeral and view-once wrappers in either order.
     for (let depth = 0; depth < 12 && content && typeof content === 'object'; depth += 1) {
         if (visited.has(content)) break;
         visited.add(content);
-
         let next = null;
         for (const key of VIEW_ONCE_WRAPPERS) {
             const wrapper = content[key];
@@ -39,47 +37,65 @@ function unwrapQuotedMessage(value) {
 
     for (const [key, type] of Object.entries(MEDIA_TYPES)) {
         const media = content?.[key];
-        if (media && (media.viewOnce === true || media.viewOnceV2 === true || media.isViewOnce === true)) {
-            isViewOnce = true;
-            return { isViewOnce, mediaType: type, media };
-        }
+        if (!media || typeof media !== 'object') continue;
+        if (media.viewOnce === true || media.viewOnceV2 === true || media.isViewOnce === true) isViewOnce = true;
+        return { content, isViewOnce, mediaType: type, media };
     }
-    for (const [key, type] of Object.entries(MEDIA_TYPES)) {
-        if (content?.[key] && typeof content[key] === 'object') {
-            return { isViewOnce, mediaType: type, media: content[key] };
-        }
-    }
-    return { isViewOnce, mediaType: null, media: null };
+    return { content, isViewOnce, mediaType: null, media: null };
 }
 
-function getQuotedMessage(msg) {
+function getQuoteContext(msg) {
     const message = msg?.message || {};
     const candidates = [
-        message.extendedTextMessage?.contextInfo?.quotedMessage,
-        message.ephemeralMessage?.message?.extendedTextMessage?.contextInfo?.quotedMessage,
-        message.viewOnceMessage?.message?.extendedTextMessage?.contextInfo?.quotedMessage,
-        message.viewOnceMessageV2?.message?.extendedTextMessage?.contextInfo?.quotedMessage,
-        message.viewOnceMessageV2Extension?.message?.extendedTextMessage?.contextInfo?.quotedMessage,
+        message.extendedTextMessage?.contextInfo,
+        message.ephemeralMessage?.message?.extendedTextMessage?.contextInfo,
+        message.viewOnceMessage?.message?.extendedTextMessage?.contextInfo,
+        message.viewOnceMessageV2?.message?.extendedTextMessage?.contextInfo,
+        message.viewOnceMessageV2Extension?.message?.extendedTextMessage?.contextInfo,
     ];
-    return candidates.find(candidate => candidate && typeof candidate === 'object') || null;
+    return candidates.find(context => context?.quotedMessage) || null;
+}
+
+function hasDownloadReference(media) {
+    return Boolean(media && (media.directPath || media.url));
 }
 
 function sendReply(sock, from, msg, text) {
     return sock.sendMessage(from, { text }, msg ? { quoted: msg } : undefined);
 }
 
-async function vvCommand(sock, from, msg) {
-    const quoted = getQuotedMessage(msg);
-    if (!quoted) {
+async function vvCommand(sock, from, msg, messageLogs = {}) {
+    const context = getQuoteContext(msg);
+    if (!context?.quotedMessage) {
         return sendReply(sock, from, msg, 'Reply directly to a view-once image, video, or audio message with `.vv`.');
     }
 
-    const { isViewOnce, mediaType, media } = unwrapQuotedMessage(quoted);
-    if (!media || !mediaType) {
+    const quotedResult = unwrapMessage(context.quotedMessage);
+    if (!quotedResult.media || !quotedResult.mediaType) {
         return sendReply(sock, from, msg, 'The replied message does not contain supported media. Supported types: image, video, and audio.');
     }
-    if (!isViewOnce) {
+    if (!quotedResult.isViewOnce) {
         return sendReply(sock, from, msg, 'The replied media is not marked as view-once. Reply to the original view-once message and try again.');
+    }
+
+    let media = quotedResult.media;
+    let mediaType = quotedResult.mediaType;
+
+    // WhatsApp may omit directPath/url from contextInfo. Use the original incoming
+    // message retained by index.js (same chat only) when the quoted node is incomplete.
+    if (!hasDownloadReference(media) && context.stanzaId) {
+        const cached = messageLogs?.[context.stanzaId];
+        if (cached?.isViewOnce && cached.chatId === from && cached.rawMessage) {
+            const original = unwrapMessage(cached.rawMessage);
+            if (original.isViewOnce && original.media && original.mediaType && hasDownloadReference(original.media)) {
+                media = original.media;
+                mediaType = original.mediaType;
+            }
+        }
+    }
+
+    if (!hasDownloadReference(media)) {
+        return sendReply(sock, from, msg, 'The original media is not available in the bot cache and WhatsApp omitted its download reference. The bot must have received that view-once message while online; then reply directly to it with `.vv`.');
     }
 
     try {
