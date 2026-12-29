@@ -355,4 +355,4 @@ function getCommandCounts(categories) {
     return { unique: new Set(entries.map(entry => entry.name)).size, entries: entries.length };
 }
 
-module.exports = { CATEGORY_ORDER, buildCommandCategories, getCommandCounts };
+module.exports = { CATEGORY_ORDER, OWNER_COMMANDS: CATEGORY_SETS['👑 OWNER'], buildCommandCategories, getCommandCounts };
