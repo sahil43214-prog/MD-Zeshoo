@@ -55,49 +55,126 @@ const miscCommands = require('./commands/misc');
 const { channelContextInfo } = require('./commands/channel-button');
 
 // Inline view-once recovery command (.vv).
+function unwrapViewOnceContent(value) {
+    let content = value;
+    let isViewOnce = false;
+    const visited = new Set();
+    const wrappers = ['viewOnceMessage', 'viewOnceMessageV2', 'viewOnceMessageV2Extension', 'ephemeralMessage', 'documentWithCaptionMessage'];
+    const mediaTypes = { imageMessage: 'image', videoMessage: 'video', audioMessage: 'audio' };
+
+    for (let depth = 0; depth < 12 && content && typeof content === 'object'; depth += 1) {
+        if (visited.has(content)) break;
+        visited.add(content);
+        let next = null;
+        for (const key of wrappers) {
+            const wrapper = content[key];
+            if (!wrapper || typeof wrapper !== 'object') continue;
+            if (key.startsWith('viewOnce')) isViewOnce = true;
+            next = wrapper.message || wrapper;
+            break;
+        }
+        if (!next || next === content) break;
+        content = next;
+    }
+
+    for (const [key, type] of Object.entries(mediaTypes)) {
+        const media = content?.[key];
+        if (!media || typeof media !== 'object') continue;
+        if (media.viewOnce === true || media.viewOnceV2 === true || media.isViewOnce === true) isViewOnce = true;
+        return { isViewOnce, mediaType: type, media };
+    }
+    return { isViewOnce, mediaType: null, media: null };
+}
+
+function hasViewOnceDownloadReference(media) {
+    return Boolean(media && (typeof media.directPath === 'string' && media.directPath || typeof media.url === 'string' && media.url));
+}
+
+function findViewOnceQuoteContext(message) {
+    const visited = new Set();
+    const visit = (node, depth = 0) => {
+        if (!node || typeof node !== 'object' || depth > 10 || visited.has(node)) return null;
+        visited.add(node);
+        if (node.contextInfo?.quotedMessage) return node.contextInfo;
+        for (const key of ['extendedTextMessage', 'ephemeralMessage', 'viewOnceMessage', 'viewOnceMessageV2', 'viewOnceMessageV2Extension', 'documentWithCaptionMessage']) {
+            const found = visit(node[key]?.message || node[key], depth + 1);
+            if (found) return found;
+        }
+        return null;
+    };
+    return visit(message);
+}
+
 async function handleViewOnceCommand(sock, from, msg) {
-    const loadEmojis = ['⏳', '🔓', '👁️'];
-    for (const emoji of loadEmojis) {
+    for (const emoji of ['⏳', '🔓', '👁️']) {
         try { await sock.sendMessage(from, { react: { text: emoji, key: msg.key } }); } catch (_) {}
     }
 
-    const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+    const quoteContext = findViewOnceQuoteContext(msg?.message);
+    const quoted = quoteContext?.quotedMessage;
     if (!quoted) {
-        return sock.sendMessage(from, { text: '❌ Please reply to a View-Once message.' }, { quoted: msg });
+        return sock.sendMessage(from, { text: '❌ Reply directly to a view-once image, video, or audio message with `.vv`.' }, { quoted: msg });
     }
 
-    let message = quoted;
-    for (let depth = 0; depth < 8 && message; depth += 1) {
-        const wrapper = message.viewOnceMessageV2 || message.viewOnceMessage || message.viewOnceMessageV2Extension || message.ephemeralMessage;
-        if (!wrapper?.message) break;
-        message = wrapper.message;
+    const quotedMedia = unwrapViewOnceContent(quoted);
+    if (!quotedMedia.isViewOnce) {
+        return sock.sendMessage(from, { text: '❌ The replied message is not marked as view-once.' }, { quoted: msg });
+    }
+    if (!quotedMedia.media || !quotedMedia.mediaType) {
+        return sock.sendMessage(from, { text: '❌ Supported view-once media: image, video, and audio.' }, { quoted: msg });
     }
 
-    const mediaEntry = Object.entries(message || {}).find(([type, media]) =>
-        ['imageMessage', 'videoMessage', 'audioMessage'].includes(type) && media && typeof media === 'object'
-    );
-    if (!mediaEntry) {
-        return sock.sendMessage(from, { text: '❌ Not a View-Once image, video, or audio message.' }, { quoted: msg });
-    }
-
-    const [vType, media] = mediaEntry;
-    try {
-        const stream = await downloadContentFromMessage(media, vType.replace('Message', ''));
-        const chunks = [];
-        for await (const chunk of stream) if (chunk?.length) chunks.push(Buffer.from(chunk));
-        const buffer = Buffer.concat(chunks);
-        if (!buffer.length) throw new Error('Empty media stream');
-
-        if (vType === 'imageMessage') {
-            return sock.sendMessage(from, { image: buffer, mimetype: media.mimetype || 'image/jpeg', caption: '✅ View-Once Image Downloaded' }, { quoted: msg });
+    // QuotedMessage may omit directPath. Keep original view-once nodes only in
+    // this bounded in-memory cache, and never use a cached message from another chat.
+    const sources = [{ ...quotedMedia, source: 'quoted message' }];
+    const stanzaId = quoteContext.stanzaId;
+    const cached = stanzaId ? messageLogs[stanzaId] : null;
+    if (cached?.isViewOnce && cached.chatId === from && cached.rawMessage) {
+        const cachedMedia = unwrapViewOnceContent(cached.rawMessage);
+        if (cachedMedia.isViewOnce && cachedMedia.media && cachedMedia.mediaType &&
+            !sources.some(source => source.media === cachedMedia.media)) {
+            sources.push({ ...cachedMedia, source: 'cached original message' });
         }
-        if (vType === 'videoMessage') {
-            return sock.sendMessage(from, { video: buffer, mimetype: media.mimetype || 'video/mp4', caption: '✅ View-Once Video Downloaded' }, { quoted: msg });
-        }
-        return sock.sendMessage(from, { audio: buffer, mimetype: media.mimetype || 'audio/mp4', ptt: media.ptt === true }, { quoted: msg });
-    } catch (error) {
-        return sock.sendMessage(from, { text: `❌ Failed to download View-Once media: ${error?.message || 'media unavailable'}` }, { quoted: msg });
     }
+
+    const usableSources = sources.filter(source => hasViewOnceDownloadReference(source.media));
+    if (!usableSources.length) {
+        return sock.sendMessage(from, {
+            text: '❌ WhatsApp did not include a media download reference, and the original message is not available in this session cache. The bot must receive the view-once message while online; then reply directly to that same message with `.vv`.',
+        }, { quoted: msg });
+    }
+
+    let buffer;
+    let selected;
+    let lastError;
+    for (const source of usableSources) {
+        try {
+            const stream = await downloadContentFromMessage(source.media, source.mediaType);
+            const chunks = [];
+            for await (const chunk of stream) if (chunk?.length) chunks.push(Buffer.from(chunk));
+            const candidate = Buffer.concat(chunks);
+            if (!candidate.length) throw new Error('WhatsApp returned an empty media stream.');
+            buffer = candidate;
+            selected = source;
+            break;
+        } catch (error) {
+            lastError = error;
+        }
+    }
+
+    if (!buffer || !selected) {
+        const reason = lastError?.message ? `: ${lastError.message}` : '.';
+        return sock.sendMessage(from, { text: `❌ Could not download the view-once media${reason}` }, { quoted: msg });
+    }
+
+    const media = selected.media;
+    if (selected.mediaType === 'image') {
+        return sock.sendMessage(from, { image: buffer, mimetype: media.mimetype || 'image/jpeg', caption: '✅ View-Once Image Downloaded' }, { quoted: msg });
+    }
+    if (selected.mediaType === 'video') {
+        return sock.sendMessage(from, { video: buffer, mimetype: media.mimetype || 'video/mp4', caption: '✅ View-Once Video Downloaded' }, { quoted: msg });
+    }
+    return sock.sendMessage(from, { audio: buffer, mimetype: media.mimetype || 'audio/mp4', ptt: media.ptt === true }, { quoted: msg });
 }
 
 // Import all commands
@@ -1551,8 +1628,12 @@ class BotSession {
                             let logEntry = {
                                 text,
                                 type,
-                                isViewOnce: containsViewOnceMessage(msg.message)
+                                isViewOnce: containsViewOnceMessage(msg.message),
+                                chatId: from
                             };
+                            // Retain the original view-once message in bounded memory only,
+                            // so .vv can use its media reference if WhatsApp omits it in quotes.
+                            if (logEntry.isViewOnce) logEntry.rawMessage = msg.message;
                             logEntry.pushName = msg.pushName || 'User';
                             messageLogs[msgId] = logEntry;
                             // Do not download or retain view-once media. Keep ordinary
