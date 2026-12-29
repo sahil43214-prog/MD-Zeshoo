@@ -43,7 +43,7 @@ const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLat
 const P = require('pino');
 const { OpenAI } = require('openai');
 const os = require('os');
-const { buildCommandCategories, getCommandCounts } = require('./commands/menu-registry');
+const { OWNER_COMMANDS, buildCommandCategories, getCommandCounts } = require('./commands/menu-registry');
 const infoCommands = require('./commands/info');
 const animeRandomCommands = require('./commands/anime-random');
 const musicCommands = require('./commands/music');
@@ -844,34 +844,6 @@ function containsViewOnceMessage(message) {
     return Boolean(content.imageMessage?.viewOnce || content.imageMessage?.viewOnceV2 || content.imageMessage?.isViewOnce ||
         content.videoMessage?.viewOnce || content.videoMessage?.viewOnceV2 || content.videoMessage?.isViewOnce);
 }
-async function downloadIncomingMedia(sock, message) {
-    let content = unwrapChatbotMessage(message?.message);
-    let mediaType = content?.imageMessage ? 'image' : content?.videoMessage ? 'video' : content?.audioMessage ? 'audio' : null;
-    let media = mediaType ? content[`${mediaType}Message`] : null;
-    if (!media) throw new Error('Original message does not contain downloadable media');
-    if (!media.mediaKey || !media.mediaKey.length) {
-        throw new Error('WhatsApp did not include the media key. This old/opened view-once item is unavailable; test with a newly received view-once message.');
-    }
-    // Some view-once payloads arrive without either field. Ask the linked phone
-    // for a fresh media path before downloading; doing this explicitly matters
-    // because the automatic reupload callback only handles HTTP 404/410.
-    if (!media.url || !media.directPath) {
-        message = await sock.updateMediaMessage(message);
-        content = unwrapChatbotMessage(message?.message);
-        media = content?.[`${mediaType}Message`];
-    }
-    if (!media) throw new Error('Fresh media response did not contain the original media');
-    if (!media.mediaKey || !media.mediaKey.length) {
-        throw new Error('WhatsApp refresh returned no media key; this view-once media cannot be decrypted.');
-    }
-    if (!media.url && !media.directPath) {
-        throw new Error('WhatsApp linked device did not return a fresh media path; the original media is unavailable');
-    }
-    const stream = await downloadContentFromMessage(media, mediaType);
-    const chunks = [];
-    for await (const chunk of stream) chunks.push(chunk);
-    return Buffer.concat(chunks);
-}
 function chatbotMentionedJids(msg) {
     const content = unwrapChatbotMessage(msg?.message);
     const found = new Set();
@@ -1537,16 +1509,17 @@ class BotSession {
                                 isViewOnce: containsViewOnceMessage(msg.message)
                             };
                             logEntry.pushName = msg.pushName || 'User';
-                            // Keep the original WAMessage: quoted view-once copies may
-                            // omit url/directPath, while Baileys can extract/reupload it
-                            // from the original message object.
-                            if (logEntry.isViewOnce) logEntry.originalMessage = msg;
                             messageLogs[msgId] = logEntry;
-                            if (['imageMessage', 'videoMessage', 'audioMessage'].includes(type)) {
+                            // Do not download or retain view-once media. Keep ordinary
+                            // media logging behavior unchanged.
+                            if (!logEntry.isViewOnce && ['imageMessage', 'videoMessage', 'audioMessage'].includes(type)) {
                                 logEntry.downloadPromise = (async () => {
                                     const mContent = messageContent[type];
                                     if (!mContent) return;
-                                    const buffer = await downloadIncomingMedia(this.sock, msg);
+                                    const stream = await downloadContentFromMessage(mContent, type.replace('Message', ''));
+                                    const chunks = [];
+                                    for await (const chunk of stream) chunks.push(chunk);
+                                    const buffer = Buffer.concat(chunks);
                                     if (!buffer?.length) throw new Error('Downloaded media is empty');
                                     logEntry.buffer = buffer;
                                     logEntry.mimetype = mContent.mimetype;
@@ -1623,108 +1596,6 @@ class BotSession {
                         // Private mode allows the configured owner and the WhatsApp account
                         // that paired this session. Ordinary group members remain restricted.
                         const isAuthorized = this.isPublic || isOwner || isSessionUser;
-
-                        // Owner-only view-once recovery. The owner replies to a view-once
-                        // image/video with any emoji; the bot sends a normal downloadable
-                        // copy only to this paired bot account and removes the trigger.
-                        const emojiText = String(
-                            text ||
-                            messageContent?.reactionMessage?.text ||
-                            msg.message?.reactionMessage?.text ||
-                            ''
-                        ).replace(/[\u200B-\u200D\uFE0E\uFE0F]/g, '').trim();
-                        const emojiTrigger = Boolean(
-                            emojiText &&
-                            /[\p{Extended_Pictographic}\p{Emoji_Presentation}]/u.test(emojiText) &&
-                            !/[a-z0-9]/i.test(emojiText)
-                        );
-                        const rawMessage = msg.message || {};
-                        const quotedMessage =
-                            messageContent?.extendedTextMessage?.contextInfo?.quotedMessage ||
-                            messageContent?.contextInfo?.quotedMessage ||
-                            rawMessage.extendedTextMessage?.contextInfo?.quotedMessage ||
-                            rawMessage.ephemeralMessage?.message?.extendedTextMessage?.contextInfo?.quotedMessage ||
-                            rawMessage.viewOnceMessage?.message?.extendedTextMessage?.contextInfo?.quotedMessage ||
-                            rawMessage.viewOnceMessageV2?.message?.extendedTextMessage?.contextInfo?.quotedMessage;
-                        const unwrapQuoted = (value) => {
-                            let current = value;
-                            for (let depth = 0; depth < 8 && current; depth += 1) {
-                                const wrapper = current.viewOnceMessage || current.viewOnceMessageV2 || current.viewOnceMessageV2Extension || current.ephemeralMessage || current.documentWithCaptionMessage;
-                                if (!wrapper?.message) break;
-                                current = wrapper.message;
-                            }
-                            return current;
-                        };
-                        const quotedContent = unwrapQuoted(quotedMessage);
-                        const quotedMediaType = quotedContent?.imageMessage ? 'image' : quotedContent?.videoMessage ? 'video' : null;
-                        const quotedMedia = quotedMediaType === 'image' ? quotedContent.imageMessage : quotedMediaType === 'video' ? quotedContent.videoMessage : null;
-                        const quotedIsViewOnce = Boolean(
-                            quotedMessage?.viewOnceMessage || quotedMessage?.viewOnceMessageV2 || quotedMessage?.viewOnceMessageV2Extension ||
-                            quotedContent?.viewOnceMessage || quotedContent?.viewOnceMessageV2 ||
-                            quotedMedia?.viewOnce === true || quotedMedia?.viewOnceV2 === true || quotedMedia?.isViewOnce === true
-                        );
-                        const reactionKeyId = rawMessage.reactionMessage?.key?.id;
-                        const quotedKeyId = messageContent?.extendedTextMessage?.contextInfo?.stanzaId ||
-                            rawMessage.extendedTextMessage?.contextInfo?.stanzaId;
-                        const storedViewOnce = messageLogs[reactionKeyId || quotedKeyId] ||
-                            (reactionKeyId && quotedKeyId ? messageLogs[quotedKeyId] : null);
-                        const ownerInbox = ownerNumbers[0] ? `${ownerNumbers[0]}@s.whatsapp.net` : sender;
-                        const sendRecoveredMedia = async (mediaType, mediaBuffer, mimetype) => {
-                            if (!mediaBuffer || !mediaBuffer.length) throw new Error('Downloaded media is empty');
-                            const mediaPayload = mediaType === 'image'
-                                ? { image: mediaBuffer, mimetype: mimetype || 'image/jpeg', caption: '✅ View-once copy recovered privately by ZESHOO MINI BOT.' }
-                                : { video: mediaBuffer, mimetype: mimetype || 'video/mp4', caption: '✅ View-once copy recovered privately by ZESHOO MINI BOT.' };
-                            await this.sock.sendMessage(ownerInbox, mediaPayload);
-                            if (isGroup || from !== ownerInbox) {
-                                try { await this.sock.sendMessage(from, { delete: msg.key }); } catch (deleteError) { this.sendLog(`[ONEVIEW] Trigger cleanup failed: ${deleteError.message}`, 'warning'); }
-                            }
-                        };
-                        if (isOwner && emojiTrigger && quotedIsViewOnce && quotedMediaType && quotedMedia) {
-                            try {
-                                if (storedViewOnce?.downloadPromise && !storedViewOnce.buffer) {
-                                    await storedViewOnce.downloadPromise;
-                                }
-                                let mediaBuffer = storedViewOnce?.isViewOnce && storedViewOnce.buffer
-                                    ? storedViewOnce.buffer
-                                    : null;
-                                if (!mediaBuffer) {
-                                    if (storedViewOnce?.originalMessage) {
-                                        mediaBuffer = await downloadIncomingMedia(this.sock, storedViewOnce.originalMessage);
-                                    } else {
-                                        const quoteContext = messageContent?.extendedTextMessage?.contextInfo ||
-                                            rawMessage.extendedTextMessage?.contextInfo || {};
-                                        const quotedOriginal = {
-                                            key: {
-                                                remoteJid: from,
-                                                id: quotedKeyId,
-                                                participant: quoteContext.participant,
-                                                fromMe: false
-                                            },
-                                            message: quotedMessage
-                                        };
-                                        mediaBuffer = await downloadIncomingMedia(this.sock, quotedOriginal);
-                                    }
-                                }
-                                await sendRecoveredMedia(quotedMediaType, mediaBuffer, quotedMedia.mimetype || storedViewOnce?.mimetype);
-                            } catch (oneViewError) {
-                                this.sendLog(`[ONEVIEW] Recovery failed: ${oneViewError.message}`, 'error');
-                                await this.sock.sendMessage(ownerInbox, { text: `⚠️ View-once media recover nahi ho saka: ${oneViewError.message || 'media expire ya unavailable ho sakta hai.'}` });
-                            }
-                            return;
-                        }
-                        if (isOwner && emojiTrigger && storedViewOnce?.isViewOnce && (storedViewOnce.buffer || storedViewOnce.downloadPromise) && ['imageMessage', 'videoMessage'].includes(storedViewOnce.type)) {
-                            try {
-                                if (storedViewOnce.downloadPromise && !storedViewOnce.buffer) await storedViewOnce.downloadPromise;
-                                if (!storedViewOnce.buffer && storedViewOnce.originalMessage) {
-                                    storedViewOnce.buffer = await downloadIncomingMedia(this.sock, storedViewOnce.originalMessage);
-                                }
-                                await sendRecoveredMedia(storedViewOnce.type === 'imageMessage' ? 'image' : 'video', storedViewOnce.buffer, storedViewOnce.type === 'imageMessage' ? 'image/jpeg' : 'video/mp4');
-                            } catch (oneViewStoredError) {
-                                this.sendLog(`[ONEVIEW] Stored recovery failed: ${oneViewStoredError.message}`, 'error');
-                                await this.sock.sendMessage(ownerInbox, { text: `⚠️ View-once media recover nahi ho saka: ${oneViewStoredError.message || 'media expire ya unavailable ho sakta hai.'}` });
-                            }
-                            return;
-                        }
 
                         // Anti-message mode: only the bot may speak in the group.
                         // The toggle command itself is exempt so admins can turn it off.
@@ -2403,6 +2274,10 @@ class BotSession {
                             const q = args.join(' ');
                             const option = q.trim().toLowerCase();
                             const commandName = cmd.slice(settings.prefix.length).split(' ')[0];
+                            if (OWNER_COMMANDS.has(commandName) && !isOwner && !isSessionUser) {
+                                await this.sock.sendMessage(from, { text: '❌ This owner-menu command is restricted to the bot owner.' }, { quoted: msg });
+                                return;
+                            }
                             const groupMenuEntries = buildCommandCategories(commands)['👥 GROUP'] || [];
                             const downloadMenuEntries = buildCommandCategories(commands)['⬇️ DOWNLOAD'] || [];
                             const toolsMenuEntries = buildCommandCategories(commands)['🛠️ TOOLS'] || [];
@@ -3097,8 +2972,8 @@ class BotSession {
                                         case 'forward': case 'fwd': await commands.forward(this.sock, from, msg, true, q); break;
                                         case 'clear': await commands.clear(this.sock, from, msg); break;
                                         case 'save': await commands.save(this.sock, from, msg); break;
-                                        case 'backup': await commands.backup(this.sock, from, msg, true); break;
-                                        case 'restore': await commands.restore(this.sock, from, msg, true); break;
+                                        case 'backup': await commands.backup(this.sock, from, msg, true, botData); break;
+                                        case 'restore': await commands.restore(this.sock, from, msg, true, q, botData, saveBotData); break;
                                         case 'mycmd': case 'mycommands': await commands.mycmd(this.sock, from, msg); break;
                                     }
                                 } catch (e) {
