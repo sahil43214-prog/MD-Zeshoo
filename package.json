@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node index.js",
     "dev": "nodemon index.js",
-    "test": "node scripts/test-chatbot.js && node scripts/test-multisession.js && node scripts/test-new-commands.js && node scripts/test-oneview.js && node scripts/test-private-mode.js && node scripts/test-status-menu.js && node scripts/test-railway-ai-config.js"
+    "test": "node scripts/test-chatbot.js && node scripts/test-multisession.js && node scripts/test-new-commands.js && node scripts/test-oneview.js && node scripts/test-owner-menu.js && node scripts/test-private-mode.js && node scripts/test-status-menu.js && node scripts/test-railway-ai-config.js"
   },
   "dependencies": {
     "@whiskeysockets/baileys": "^7.0.0-rc14",
