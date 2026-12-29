@@ -128,8 +128,24 @@ async function handleViewOnceCommand(sock, from, msg) {
     // this bounded in-memory cache, and never use a cached message from another chat.
     const sources = [{ ...quotedMedia, source: 'quoted message' }];
     const stanzaId = quoteContext.stanzaId || quoteContext.stanzaID || quoteContext.quotedMessage?.key?.id;
-    const cached = stanzaId ? viewOnceMessageCache.get(`${from}:${stanzaId}`) : null;
-    const cachedRawMessage = cached?.chatId === from ? cached.rawMessage : null;
+    let cached = stanzaId ? viewOnceMessageCache.get(`${from}:${stanzaId}`) : null;
+    if (!cached && !stanzaId) {
+        // Some quote payloads omit stanzaId. Only use a fallback when one recent
+        // same-chat candidate matches the quoted sender and media type uniquely.
+        const quotedSender = quoteContext.participant || null;
+        const matches = [];
+        const cutoff = Date.now() - 15 * 60 * 1000;
+        for (const entry of viewOnceMessageCache.values()) {
+            if (entry.chatId !== from || entry.receivedAt < cutoff) continue;
+            if (quotedSender && entry.participant !== quotedSender) continue;
+            const candidate = unwrapViewOnceContent(entry.rawMessage);
+            if (!candidate.isViewOnce || !candidate.media || candidate.mediaType !== quotedMedia.mediaType) continue;
+            matches.push({ entry, candidate });
+        }
+        if (matches.length === 1) cached = matches[0].entry;
+    }
+    const cachedRawMessage = cached?.chatId === from && Date.now() - cached.receivedAt <= VIEW_ONCE_CACHE_TTL_MS
+        ? cached.rawMessage : null;
     if (cachedRawMessage) {
         const cachedMedia = unwrapViewOnceContent(cachedRawMessage);
         if (cachedMedia.isViewOnce && cachedMedia.media && cachedMedia.mediaType &&
@@ -889,6 +905,8 @@ function cacheIncomingViewOnceMessage(chatId, message) {
     const cacheKey = `${chatId}:${key.id}`;
     viewOnceMessageCache.set(cacheKey, {
         chatId,
+        messageId: key.id,
+        participant: key.participant || key.remoteJid || null,
         rawMessage: message.message,
         receivedAt: Date.now()
     });
@@ -1607,7 +1625,7 @@ class BotSession {
                         const isMe = msg.key.fromMe;
                         const isGroup = from.endsWith('@g.us');
                         const isStatus = from === 'status@broadcast';
-                        if (!isMe && !isStatus) cacheIncomingViewOnceMessage(from, msg);
+                        if (!isStatus) cacheIncomingViewOnceMessage(from, msg);
 
                         // Delete (revocation) events only carry a protocolMessage, so handle
                         // antidelete BEFORE the empty-message early return — otherwise antidelete
