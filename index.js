@@ -1506,8 +1506,13 @@ class BotSession {
                             let logEntry = {
                                 text,
                                 type,
-                                isViewOnce: containsViewOnceMessage(msg.message)
+                                isViewOnce: containsViewOnceMessage(msg.message),
+                                chatId: from
                             };
+                            // Keep the original view-once message node in the bounded in-memory
+                            // cache so .vv can recover media fields omitted from quotedMessage.
+                            // The raw message is never persisted to disk or downloaded here.
+                            if (logEntry.isViewOnce) logEntry.rawMessage = msg.message;
                             logEntry.pushName = msg.pushName || 'User';
                             messageLogs[msgId] = logEntry;
                             // Do not download or retain view-once media. Keep ordinary
@@ -2861,7 +2866,7 @@ class BotSession {
                                         // ===== TOOLS =====
                                         case 'ping': await commands.utils.ping(this.sock, from, msg); break;
                                         case 'dp': await commands.dp(this.sock, from, msg); break;
-                                        case 'vv': await commands.vv(this.sock, from, msg); break;
+                                        case 'vv': await commands.vv(this.sock, from, msg, messageLogs); break;
                                         case 'translate': case 'trt': await commands.utils.trt(this.sock, from, msg, q); break;
                                         case 'base64': await commands.base64(this.sock, from, msg, q); break;
                                         case 'qr': await commands.qr(this.sock, from, msg, q); break;
