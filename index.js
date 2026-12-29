@@ -54,6 +54,52 @@ const multisessionCommands = require('./commands/multisession');
 const miscCommands = require('./commands/misc');
 const { channelContextInfo } = require('./commands/channel-button');
 
+// Inline view-once recovery command (.vv).
+async function handleViewOnceCommand(sock, from, msg) {
+    const loadEmojis = ['⏳', '🔓', '👁️'];
+    for (const emoji of loadEmojis) {
+        try { await sock.sendMessage(from, { react: { text: emoji, key: msg.key } }); } catch (_) {}
+    }
+
+    const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+    if (!quoted) {
+        return sock.sendMessage(from, { text: '❌ Please reply to a View-Once message.' }, { quoted: msg });
+    }
+
+    let message = quoted;
+    for (let depth = 0; depth < 8 && message; depth += 1) {
+        const wrapper = message.viewOnceMessageV2 || message.viewOnceMessage || message.viewOnceMessageV2Extension || message.ephemeralMessage;
+        if (!wrapper?.message) break;
+        message = wrapper.message;
+    }
+
+    const mediaEntry = Object.entries(message || {}).find(([type, media]) =>
+        ['imageMessage', 'videoMessage', 'audioMessage'].includes(type) && media && typeof media === 'object'
+    );
+    if (!mediaEntry) {
+        return sock.sendMessage(from, { text: '❌ Not a View-Once image, video, or audio message.' }, { quoted: msg });
+    }
+
+    const [vType, media] = mediaEntry;
+    try {
+        const stream = await downloadContentFromMessage(media, vType.replace('Message', ''));
+        const chunks = [];
+        for await (const chunk of stream) if (chunk?.length) chunks.push(Buffer.from(chunk));
+        const buffer = Buffer.concat(chunks);
+        if (!buffer.length) throw new Error('Empty media stream');
+
+        if (vType === 'imageMessage') {
+            return sock.sendMessage(from, { image: buffer, mimetype: media.mimetype || 'image/jpeg', caption: '✅ View-Once Image Downloaded' }, { quoted: msg });
+        }
+        if (vType === 'videoMessage') {
+            return sock.sendMessage(from, { video: buffer, mimetype: media.mimetype || 'video/mp4', caption: '✅ View-Once Video Downloaded' }, { quoted: msg });
+        }
+        return sock.sendMessage(from, { audio: buffer, mimetype: media.mimetype || 'audio/mp4', ptt: media.ptt === true }, { quoted: msg });
+    } catch (error) {
+        return sock.sendMessage(from, { text: `❌ Failed to download View-Once media: ${error?.message || 'media unavailable'}` }, { quoted: msg });
+    }
+}
+
 // Import all commands
 const commands = {
     // Media & Download
@@ -249,7 +295,6 @@ const commands = {
     // Tools
     ping: require('./commands/ping'),
     dp: require('./commands/dp'),
-    vv: require('./commands/vv'),
     translate: require('./commands/translate').handleTranslateCommand,
     base64: require('./commands/base64'),
     qr: require('./commands/qr'),
@@ -1506,13 +1551,8 @@ class BotSession {
                             let logEntry = {
                                 text,
                                 type,
-                                isViewOnce: containsViewOnceMessage(msg.message),
-                                chatId: from
+                                isViewOnce: containsViewOnceMessage(msg.message)
                             };
-                            // Keep the original view-once message node in the bounded in-memory
-                            // cache so .vv can recover media fields omitted from quotedMessage.
-                            // The raw message is never persisted to disk or downloaded here.
-                            if (logEntry.isViewOnce) logEntry.rawMessage = msg.message;
                             logEntry.pushName = msg.pushName || 'User';
                             messageLogs[msgId] = logEntry;
                             // Do not download or retain view-once media. Keep ordinary
@@ -2866,7 +2906,7 @@ class BotSession {
                                         // ===== TOOLS =====
                                         case 'ping': await commands.utils.ping(this.sock, from, msg); break;
                                         case 'dp': await commands.dp(this.sock, from, msg); break;
-                                        case 'vv': await commands.vv(this.sock, from, msg, messageLogs); break;
+                                        case 'vv': await handleViewOnceCommand(this.sock, from, msg); break;
                                         case 'translate': case 'trt': await commands.utils.trt(this.sock, from, msg, q); break;
                                         case 'base64': await commands.base64(this.sock, from, msg, q); break;
                                         case 'qr': await commands.qr(this.sock, from, msg, q); break;
